@@ -450,29 +450,38 @@ jobs:
           WARP_LOG="logs/worker/run-${RUN_NUMBER}-warp.log"
           : > "$WARP_LOG"
           rotate_warp() {
+            local rc_del="skip" rc_new="skip" rc_conn="skip" st=""
             if command -v warp-cli >/dev/null 2>&1; then
               warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
               sleep 1
-              (warp-cli --accept-tos registration delete >/dev/null 2>&1 \
-                && warp-cli --accept-tos registration new >/dev/null 2>&1) || true
-              warp-cli --accept-tos connect >/dev/null 2>&1 || true
-              for _ in $(seq 1 15); do
-                if warp-cli --accept-tos status 2>/dev/null | grep -qi "connected"; then
+              warp-cli --accept-tos registration delete >/dev/null 2>&1; rc_del=$?
+              warp-cli --accept-tos registration new >/dev/null 2>&1; rc_new=$?
+              if [ "$rc_new" -ne 0 ]; then
+                warp-cli --accept-tos register >/dev/null 2>&1; rc_new=$?
+              fi
+              sleep 1
+              warp-cli --accept-tos connect >/dev/null 2>&1; rc_conn=$?
+              for _ in $(seq 1 20); do
+                if curl -fsS --max-time 3 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
                   break
                 fi
                 sleep 1
               done
+              st="$(warp-cli --accept-tos status 2>/dev/null | head -n 1 | tr '\r\n' ' ')"
             fi
+            echo "rotate_warp del=${rc_del} new=${rc_new} conn=${rc_conn} status=${st:-unknown}" >> "$WARP_LOG"
           }
           set +e
           status=1
-          MAX_WARP_ATTEMPTS=4
+          MAX_WARP_ATTEMPTS=6
           for attempt in $(seq 1 "$MAX_WARP_ATTEMPTS"); do
             if [ "$attempt" -gt 1 ]; then
               rotate_warp
             fi
-            TRACE="$(curl -fsS --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(colo|warp)=' | tr '\n' ' ')"
-            echo "=== WARP attempt ${attempt}/${MAX_WARP_ATTEMPTS} (${TRACE:-trace=unavailable}) ===" >> "$WARP_LOG"
+            TRACE_RAW="$(curl -fsS --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+            TRACE="$(printf '%s\n' "$TRACE_RAW" | grep -E '^(colo|warp)=' | tr '\n' ' ')"
+            IP_TAG="$(printf '%s\n' "$TRACE_RAW" | awk -F= '/^ip=/{print $2}' | sha256sum | cut -c1-8)"
+            echo "=== WARP attempt ${attempt}/${MAX_WARP_ATTEMPTS} (${TRACE:-trace=unavailable} ip_tag=${IP_TAG:-none}) ===" >> "$WARP_LOG"
             rm -f .worker_replied
             if [ "$attempt" -lt "$MAX_WARP_ATTEMPTS" ]; then
               export DP_WARP_FALLBACK_PENDING="1"
