@@ -342,6 +342,63 @@ jobs:
         with:
           tos: 'YES'
 
+      # Isolated DP-only AI enhancement stack (Real-ESRGAN + GFPGAN v1.4 ONNX).
+      # Skipped completely for YouTube, playlists, IG reels/posts/carousels, and
+      # Pinterest; never modifies requirements.txt or the shared Python venv cache.
+      - name: Cache DP AI runtime packages
+        if: needs.prepare.outputs.is_dp == 'true'
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/dp-ai-pkgs
+          key: dp-ai-pkgs-${{ runner.os }}-py${{ steps.py.outputs.python-version }}-v1
+
+      - name: Cache DP AI ONNX models
+        if: needs.prepare.outputs.is_dp == 'true'
+        timeout-minutes: 4
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/dp-ai-models
+          key: dp-ai-models-esrgan-gfpgan-v1
+
+      - name: Install DP AI Enhancer (ONNX, DP-only)
+        if: needs.prepare.outputs.is_dp == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          PKGS="$HOME/.cache/dp-ai-pkgs"
+          MODELS="$HOME/.cache/dp-ai-models"
+          mkdir -p "$PKGS" "$MODELS"
+          if ! PYTHONPATH="$PKGS" python3 -c "import onnxruntime, cv2, numpy" >/dev/null 2>&1; then
+            echo "Installing DP AI ONNX runtime packages into isolated cache..."
+            python3 -m pip install --no-cache-dir --upgrade --target "$PKGS" onnxruntime numpy opencv-python-headless
+          else
+            echo "Using cached DP AI ONNX runtime packages."
+          fi
+          dl_if_missing() {
+            local path="$1" min_bytes="$2" url="$3"
+            if [ -f "$path" ] && [ "$(wc -c < "$path")" -ge "$min_bytes" ]; then
+              echo "Cached model OK: $(basename "$path")"
+              return 0
+            fi
+            rm -f "$path"
+            echo "Downloading $(basename "$path")..."
+            curl -fsSL --retry 3 --max-time 120 -o "$path.tmp" "$url" && mv "$path.tmp" "$path"
+            if [ ! -f "$path" ] || [ "$(wc -c < "$path")" -lt "$min_bytes" ]; then
+              echo "WARNING: $(basename "$path") missing or truncated" >&2
+              rm -f "$path" "$path.tmp"
+              return 1
+            fi
+          }
+          dl_if_missing "$MODELS/realesr-general-x4v3.onnx" 4000000 \
+            "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx"
+          dl_if_missing "$MODELS/gfpgan_1.4.onnx" 300000000 \
+            "https://huggingface.co/facefusion/models-3.0.0/resolve/main/gfpgan_1.4.onnx"
+          dl_if_missing "$MODELS/face_detection_yunet_2023mar.onnx" 200000 \
+            "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+
       # The runner repo is public, so anyone can read these step logs. Job
       # details (chat id, link, username) are therefore read from the event
       # file inside the script instead of a step `env:` block (which GitHub
@@ -368,6 +425,8 @@ jobs:
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
           IS_DP: ${{ needs.prepare.outputs.is_dp }}
+          DP_AI_MODELS_DIR: ~/.cache/dp-ai-models
+          DP_AI_SITE_PACKAGES: ~/.cache/dp-ai-pkgs
         run: |
           echo "started=1" >> "$GITHUB_OUTPUT"
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
@@ -436,6 +495,8 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
+          DP_AI_MODELS_DIR: ~/.cache/dp-ai-models
+          DP_AI_SITE_PACKAGES: ~/.cache/dp-ai-pkgs
         run: |
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
           CP_CHAT_ID="$(ev '.client_payload.chat_id // .inputs.chat_id')"
