@@ -38,6 +38,7 @@ jobs:
       platform: ${{ steps.meta.outputs.platform }}
       use_warp: ${{ steps.meta.outputs.use_warp }}
       need_ffmpeg: ${{ steps.meta.outputs.need_ffmpeg }}
+      is_dp: ${{ steps.meta.outputs.is_dp }}
       month: ${{ steps.meta.outputs.month }}
       is_playlist: ${{ steps.playlist.outputs.is_playlist || 'false' }}
       indices: ${{ steps.playlist.outputs.indices || '[]' }}
@@ -73,12 +74,27 @@ jobs:
             PLATFORM="other"
             USE_WARP="false"
           fi
+          IS_DP="$(python3 -c '
+          import re, sys
+          s = sys.argv[1].strip()
+          reserved = {"reel", "reels", "p", "stories", "explore", "accounts", "tv", "direct"}
+          if s.startswith("/dp "):
+              print("true" if s.split(None, 1)[1].strip() else "false")
+          elif re.search(r"https?://(?:www\.|m\.)?instagram\.com/([a-zA-Z0-9_.]+)(?:[/?#]|\b)", s):
+              m = re.search(r"https?://(?:www\.|m\.)?instagram\.com/([a-zA-Z0-9_.]+)(?:[/?#]|\b)", s)
+              print("true" if m.group(1).lower() not in reserved else "false")
+          elif re.fullmatch(r"@?(?!\.)(?!.*\.\.)(?!.*\.$)[A-Za-z0-9._]{1,30}", s):
+              print("true")
+          else:
+              print("false")
+          ' "$TEXT")"
           if [ "$REQ_WARP" = "true" ]; then
             USE_WARP="true"
           fi
           echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
           echo "use_warp=$USE_WARP" >> "$GITHUB_OUTPUT"
           echo "need_ffmpeg=$NEED_FFMPEG" >> "$GITHUB_OUTPUT"
+          echo "is_dp=$IS_DP" >> "$GITHUB_OUTPUT"
           echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Private Codebase (playlist)
@@ -351,6 +367,7 @@ jobs:
           # bot for everyone except the chat ids in the ADMIN_CHAT_IDS secret.
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
+          IS_DP: ${{ needs.prepare.outputs.is_dp }}
         run: |
           echo "started=1" >> "$GITHUB_OUTPUT"
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
@@ -366,6 +383,9 @@ jobs:
             echo "ERROR: chat_id in the request is missing or not an integer." >&2
             exit 1
           fi
+          if [ "$IS_DP" = "true" ]; then
+            export DP_WARP_FALLBACK_PENDING="1"
+          fi
           cd app
           mkdir -p logs/worker
           set +e
@@ -379,8 +399,67 @@ jobs:
           echo "exit=$status" >> "$GITHUB_OUTPUT"
           if [ "$status" -eq 0 ]; then
             echo "Job finished. Details are in the private repository."
+            exit 0
+          elif [ "$IS_DP" = "true" ]; then
+            echo "dp_needs_warp=1" >> "$GITHUB_OUTPUT"
+            echo "DP lookup failed on direct IP; falling back to Cloudflare WARP."
+            exit 0
           else
             echo "Job failed (exit $status). Details are in the private repository." >&2
+            exit $status
+          fi
+
+      # Additional fallback strictly for Instagram DP/profile requests when the
+      # fast direct-IP attempt failed (does not run for YouTube, playlists, IG
+      # reels/posts/carousels, Pinterest, or DP requests that already succeeded).
+      - name: Setup Cloudflare WARP egress (DP fallback)
+        if: needs.prepare.outputs.is_dp == 'true' && steps.worker.outputs.dp_needs_warp == '1'
+        uses: sebst/actions-warp@main
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          tos: 'YES'
+
+      - name: Retry DP Worker via Cloudflare WARP
+        id: worker_warp
+        if: needs.prepare.outputs.is_dp == 'true' && steps.worker.outputs.dp_needs_warp == '1'
+        timeout-minutes: 5
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID || secrets.API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH || secrets.API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID || secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.API_HASH || secrets.TELEGRAM_API_HASH }}
+          IG_RESOLVER_URL: ${{ secrets.IG_RESOLVER_URL }}
+          IG_RESOLVER_KEY: ${{ secrets.IG_RESOLVER_KEY }}
+          RUN_NUMBER: ${{ github.run_number }}
+          MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
+          ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
+        run: |
+          ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
+          CP_CHAT_ID="$(ev '.client_payload.chat_id // .inputs.chat_id')"
+          CP_TEXT="$(ev '.client_payload.text // .client_payload.url // .inputs.text // .inputs.url')"
+          CP_MESSAGE_ID="$(ev '.client_payload.message_id // .inputs.message_id')"
+          CP_STATUS_MESSAGE_ID="$(ev '.client_payload.status_message_id // .inputs.status_message_id')"
+          export CP_USERNAME="$(ev '.client_payload.username')"
+          export CP_SENDER_NAME="$(ev '.client_payload.sender_name')"
+          export CP_THREAD_ID="$(ev '.client_payload.message_thread_id')"
+          cd app
+          rm -f .worker_replied
+          mkdir -p logs/worker
+          set +e
+          python3 process_job.py \
+            "$CP_CHAT_ID" \
+            "$CP_TEXT" \
+            "${CP_MESSAGE_ID:-0}" \
+            "${CP_STATUS_MESSAGE_ID:-0}" \
+            > "logs/worker/run-${RUN_NUMBER}-warp.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "DP WARP fallback succeeded. Details are in the private repository."
+          else
+            echo "DP WARP fallback failed (exit $status). Details are in the private repository." >&2
           fi
           exit $status
 
@@ -388,7 +467,7 @@ jobs:
       # (the user sees "retrying"); otherwise, if the worker crashed or ran
       # out of time, replace "Queued..." with an error so it never hangs.
       - name: Retry or report
-        if: always() && steps.worker.conclusion != 'success'
+        if: always() && (steps.worker.conclusion != 'success' || steps.worker_warp.conclusion == 'failure')
         timeout-minutes: 3
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
