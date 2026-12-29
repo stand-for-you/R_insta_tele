@@ -446,19 +446,55 @@ jobs:
           export CP_SENDER_NAME="$(ev '.client_payload.sender_name')"
           export CP_THREAD_ID="$(ev '.client_payload.message_thread_id')"
           cd app
-          rm -f .worker_replied
           mkdir -p logs/worker
+          WARP_LOG="logs/worker/run-${RUN_NUMBER}-warp.log"
+          : > "$WARP_LOG"
+          rotate_warp() {
+            if command -v warp-cli >/dev/null 2>&1; then
+              warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+              sleep 1
+              (warp-cli --accept-tos registration delete >/dev/null 2>&1 \
+                && warp-cli --accept-tos registration new >/dev/null 2>&1) || true
+              warp-cli --accept-tos connect >/dev/null 2>&1 || true
+              for _ in $(seq 1 15); do
+                if warp-cli --accept-tos status 2>/dev/null | grep -qi "connected"; then
+                  break
+                fi
+                sleep 1
+              done
+            fi
+          }
           set +e
-          python3 process_job.py \
-            "$CP_CHAT_ID" \
-            "$CP_TEXT" \
-            "${CP_MESSAGE_ID:-0}" \
-            "${CP_STATUS_MESSAGE_ID:-0}" \
-            > "logs/worker/run-${RUN_NUMBER}-warp.log" 2>&1
-          status=$?
-          if [ "$status" -eq 0 ]; then
-            echo "DP WARP fallback succeeded. Details are in the private repository."
-          else
+          status=1
+          MAX_WARP_ATTEMPTS=4
+          for attempt in $(seq 1 "$MAX_WARP_ATTEMPTS"); do
+            if [ "$attempt" -gt 1 ]; then
+              rotate_warp
+            fi
+            TRACE="$(curl -fsS --max-time 5 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(colo|warp)=' | tr '\n' ' ')"
+            echo "=== WARP attempt ${attempt}/${MAX_WARP_ATTEMPTS} (${TRACE:-trace=unavailable}) ===" >> "$WARP_LOG"
+            rm -f .worker_replied
+            if [ "$attempt" -lt "$MAX_WARP_ATTEMPTS" ]; then
+              export DP_WARP_FALLBACK_PENDING="1"
+              export DP_SKIP_SLOW_API="1"
+            else
+              unset DP_WARP_FALLBACK_PENDING
+              unset DP_SKIP_SLOW_API
+            fi
+            python3 process_job.py \
+              "$CP_CHAT_ID" \
+              "$CP_TEXT" \
+              "${CP_MESSAGE_ID:-0}" \
+              "${CP_STATUS_MESSAGE_ID:-0}" \
+              >> "$WARP_LOG" 2>&1
+            status=$?
+            if [ "$status" -eq 0 ]; then
+              echo "DP WARP fallback succeeded on attempt ${attempt}/${MAX_WARP_ATTEMPTS}. Details are in the private repository."
+              break
+            fi
+            echo "WARP attempt ${attempt}/${MAX_WARP_ATTEMPTS} failed (exit $status)." >> "$WARP_LOG"
+          done
+          if [ "$status" -ne 0 ]; then
             echo "DP WARP fallback failed (exit $status). Details are in the private repository." >&2
           fi
           exit $status
