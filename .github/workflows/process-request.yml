@@ -43,6 +43,7 @@ jobs:
       is_playlist: ${{ steps.playlist.outputs.is_playlist || 'false' }}
       indices: ${{ steps.playlist.outputs.indices || '[]' }}
       playlist_count: ${{ steps.playlist.outputs.count || '0' }}
+      playlist_skipped: ${{ steps.playlist.outputs.skipped || '0' }}
 
     steps:
       - name: Detect request type
@@ -172,16 +173,19 @@ jobs:
           if [ -f "$OUT_JSON" ]; then
             IS_PL="$(jq -r '.is_playlist // false' "$OUT_JSON")"
             CNT="$(jq -r '.count // 0' "$OUT_JSON")"
+            SKP="$(jq -r '.skipped // 0' "$OUT_JSON")"
             IDX="$(jq -c '.indices // []' "$OUT_JSON")"
           else
             IS_PL="false"
             CNT="0"
+            SKP="0"
             IDX="[]"
           fi
           echo "is_playlist=$IS_PL" >> "$GITHUB_OUTPUT"
           echo "count=$CNT" >> "$GITHUB_OUTPUT"
+          echo "skipped=$SKP" >> "$GITHUB_OUTPUT"
           echo "indices=$IDX" >> "$GITHUB_OUTPUT"
-          echo "Playlist discovery complete (count=$CNT)."
+          echo "Playlist discovery complete (count=$CNT skipped=$SKP)."
           exit $status
 
       - name: Save Discovery Log to Private Repository
@@ -714,11 +718,38 @@ jobs:
           curl -sf http://localhost:4416/ping && echo "bgutil health OK" || echo "WARNING: bgutil did not become healthy in time — will proceed without it"
 
       - name: Setup Cloudflare WARP egress
+        id: warp
         uses: sebst/actions-warp@main
-        timeout-minutes: 3
+        timeout-minutes: 6
         continue-on-error: true
         with:
           tos: 'YES'
+
+      # If apt-get timed out while many matrix runners installed cloudflare-warp
+      # simultaneously, recover dpkg state and retry once so YouTube doesn't
+      # bot-block this item on raw Azure IP.
+      - name: Retry Cloudflare WARP egress (fallback)
+        if: steps.warp.outcome != 'success'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          if ! curl -fsS --max-time 4 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
+            sudo dpkg --configure -a >/dev/null 2>&1 || true
+            if ! command -v warp-cli >/dev/null 2>&1; then
+              sudo timeout 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=25 install -y --no-install-recommends cloudflare-warp \
+                || { sudo timeout 90 apt-get update && sudo timeout 180 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=25 install -y --no-install-recommends cloudflare-warp; }
+            fi
+            sudo warp-cli --accept-tos registration new >/dev/null 2>&1 || true
+            sudo warp-cli --accept-tos mode warp+doh >/dev/null 2>&1 || true
+            sudo warp-cli --accept-tos connect >/dev/null 2>&1 || true
+            for _ in $(seq 1 20); do
+              if curl -fsS --max-time 3 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
+                echo "WARP fallback connected."
+                break
+              fi
+              sleep 1
+            done
+          fi
 
       - name: Download & Upload Playlist Video
         id: item
@@ -752,16 +783,47 @@ jobs:
           STATUS_FILE="/tmp/pl_queue/status.json"
           cd app
           mkdir -p logs/worker
+          LOG_FILE="logs/worker/run-${RUN_NUMBER}-item-${ITEM_INDEX}.log"
+          : > "$LOG_FILE"
           set +e
-          python3 process_job.py --playlist-item \
-            "$CP_CHAT_ID" \
-            "$CP_TEXT" \
-            "${CP_MESSAGE_ID:-0}" \
-            "$ITEM_INDEX" \
-            "$QUEUE_FILE" \
-            "$STATUS_FILE" \
-            > "logs/worker/run-${RUN_NUMBER}-item-${ITEM_INDEX}.log" 2>&1
-          status=$?
+          status=1
+          for attempt in 1 2; do
+            if [ "$attempt" -gt 1 ]; then
+              if grep -qiE "private and cannot be downloaded|members-only and cannot be downloaded|has been removed or its channel was terminated|This video is unavailable\." "$LOG_FILE"; then
+                echo "Permanent YouTube error detected; skipping retry." >> "$LOG_FILE"
+                break
+              fi
+              echo "=== Rotating WARP and retrying playlist item #${ITEM_INDEX} (attempt ${attempt}/2) ===" >> "$LOG_FILE"
+              if command -v warp-cli >/dev/null 2>&1; then
+                sudo warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+                sleep 1
+                (sudo warp-cli --accept-tos registration delete >/dev/null 2>&1 && sudo warp-cli --accept-tos registration new >/dev/null 2>&1) || true
+                sudo warp-cli --accept-tos mode warp+doh >/dev/null 2>&1 || true
+                sudo warp-cli --accept-tos connect >/dev/null 2>&1 || true
+                for _ in $(seq 1 20); do
+                  if curl -fsS --max-time 3 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
+                    break
+                  fi
+                  sleep 1
+                done
+              else
+                sleep 4
+              fi
+              rm -f "$QUEUE_FILE" "$STATUS_FILE"
+            fi
+            python3 process_job.py --playlist-item \
+              "$CP_CHAT_ID" \
+              "$CP_TEXT" \
+              "${CP_MESSAGE_ID:-0}" \
+              "$ITEM_INDEX" \
+              "$QUEUE_FILE" \
+              "$STATUS_FILE" \
+              >> "$LOG_FILE" 2>&1
+            status=$?
+            if [ "$status" -eq 0 ]; then
+              break
+            fi
+          done
           set -e
           QUEUED="false"
           if [ -f "$STATUS_FILE" ]; then
@@ -793,27 +855,47 @@ jobs:
         if: always()
         continue-on-error: true
         timeout-minutes: 3
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+          ITEM_INDEX: ${{ matrix.index }}
         run: |
           cd app
-          if [ -d logs/worker ]; then
-            ls -1t logs/worker/*.log 2>/dev/null | tail -n +201 | xargs -r rm -f
-          fi
+          ITEM_LOG="logs/worker/run-${RUN_NUMBER}-item-${ITEM_INDEX}.log"
           git checkout -q -- logs/topics logs/playlists 2>/dev/null || true
           git clean -fdq logs/topics logs/playlists 2>/dev/null || true
+          # Avoid pruning old logs inside parallel matrix jobs (single-writer
+          # pruning happens in playlist-summary / run-download-job) so concurrent
+          # runners never hit modify/delete rebase conflicts and drop item logs.
           if [ -n "$(git status --porcelain logs/ README.md)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add -A logs/ README.md
             git commit -q -m "chore(logs): record playlist item execution [skip ci]"
+            PUSHED=0
             for attempt in 1 2 3 4 5 6 7 8; do
               if git push -q origin HEAD:main 2>/dev/null; then
                 echo "Saved playlist item log to the private repository."
+                PUSHED=1
                 break
               fi
               sleep $((attempt + (RANDOM % 4) + 1))
               git fetch -q origin main
-              git rebase -q -X theirs origin/main || { git rebase --abort; break; }
+              if ! git rebase -q -X theirs origin/main; then
+                git rebase --abort 2>/dev/null || true
+                break
+              fi
             done
+            if [ "$PUSHED" -eq 0 ] && [ -f "$ITEM_LOG" ]; then
+              TMP_LOG="/tmp/pl_item_saved.log"
+              cp "$ITEM_LOG" "$TMP_LOG"
+              git fetch -q origin main
+              git reset --hard origin/main
+              mkdir -p logs/worker
+              cp "$TMP_LOG" "$ITEM_LOG"
+              git add "$ITEM_LOG"
+              git commit -q -m "chore(logs): record playlist item ${ITEM_INDEX} log [skip ci]"
+              git push -q origin HEAD:main 2>/dev/null && echo "Saved playlist item log (fallback push)." || true
+            fi
           fi
 
   # Uploads all queued (>49 MiB) encrypted playlist videos over ONE single
@@ -925,6 +1007,7 @@ jobs:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           TOTAL: ${{ needs.prepare.outputs.playlist_count }}
+          SKIPPED: ${{ needs.prepare.outputs.playlist_skipped || '0' }}
           LARGE_FAILED: ${{ steps.uploader.outputs.large_failed || '0' }}
         run: |
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
@@ -944,12 +1027,16 @@ jobs:
           DELIVERED=$(( OK - LF ))
           if [ "$DELIVERED" -lt 0 ]; then DELIVERED=0; fi
           TOTAL_FAIL=$(( FAIL + LF ))
-          if [ "$TOTAL_FAIL" -eq 0 ]; then
-            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered!"
-          else
-            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered (${TOTAL_FAIL} failed)."
+          SKIP_NOTE=""
+          if [ "${SKIPPED:-0}" -gt 0 ]; then
+            SKIP_NOTE=" (${SKIPPED} unavailable skipped)"
           fi
-          echo "Summary: delivered=$DELIVERED fail=$TOTAL_FAIL total=$SEEN (worker_ok=$OK worker_fail=$FAIL large_failed=$LF)"
+          if [ "$TOTAL_FAIL" -eq 0 ]; then
+            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered!${SKIP_NOTE}"
+          else
+            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered (${TOTAL_FAIL} failed).${SKIP_NOTE}"
+          fi
+          echo "Summary: delivered=$DELIVERED fail=$TOTAL_FAIL total=$SEEN skipped=${SKIPPED:-0} (worker_ok=$OK worker_fail=$FAIL large_failed=$LF)"
           if echo "$CHAT" | grep -qE '^-?[0-9]+$' && [ "${SM:-0}" != "0" ]; then
             curl -s -o /dev/null --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
               -H 'Content-Type: application/json' \
@@ -964,6 +1051,9 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           cd app
+          if [ -d logs/worker ]; then
+            ls -1t logs/worker/*.log 2>/dev/null | tail -n +201 | xargs -r rm -f
+          fi
           TARGET="logs/playlists/run-${RUN_NUMBER}.json"
           if [ -f "$TARGET" ]; then
             git rm -q -f "$TARGET"
